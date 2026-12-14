@@ -21,7 +21,7 @@ The ESPFileUpdater library provides functionality for checking and updating file
 Your platformio.ini should contain:
 ```
 lib_deps =
-  trip5/ESPFileUpdater@^1.6.0
+  trip5/ESPFileUpdater@^2.0.0
 ```
 
 ### Dependent on Internet, File System, and System Time
@@ -110,7 +110,7 @@ If you need to update often, specify `0d` to at least check if the remote file i
 `verbose`: use `true` or `false` to enable or disable verbose logging to serial.  It will update every step of the way.  Good for debugging.
 If not specified, assumed to be false.
 
-`verbose` only controls the step-by-step `[Info]`, `[Check]`, `[Fallback]`, `[Header]` and `[Heap]` lines.
+`verbose` only controls the step-by-step `[Info]`, `[Check]`, `[Fallback]`, `[Header]`, `[Heap]` and `[Trace]` lines.
 An `[Error]` that ends an update is printed whether `verbose` is on or off, so a failure does not need a rebuild
 to be seen.
 
@@ -213,7 +213,21 @@ updater doesn't block your other operations.  15 seconds may be excessive but sa
 
 `setUserAgent(const String& ua);` Some developers might like to know who / what program is fetching data from them.
 
-`setInsecure(bool insecure);` Enables insecure mode.  It will disable checking of secure certificates when using HTTPS connections. This may help lower memory use (not much likely).  Setting to `true` seems to make connections fail more often.
+`setInsecure(bool insecure);` Enables insecure mode.  It will disable checking of secure certificates when using HTTPS connections. Automatically `true` on ESP8266 platform.
+
+`setTLSBufferSize(size_t bytes);` ESP8266 only: the BearSSL receive buffer to request, default `8192`.  The core clamps
+it to 512..16384 and adds its own 325-byte record overhead (`MAX_IN_OVERHEAD`), so 8192 is allocated as 8517.  The
+buffer is held for the whole transfer, so keep it no larger than the files need - see "Memory and the TLS Handshake".
+Ignored on ESP32, where mbedtls sizes its own record buffers.
+
+`setSSLReserve(bool enabled);` Holds a contiguous heap reserve through `HTTPClient` setup and frees it immediately
+before the TLS handshake, so another task cannot take or fragment that block in between.  Defaults on ESP32: on, at
+40000 bytes.  Defaults on ESP8266: off.  `setSSLReserve(true)` on ESP8266 reserves the record buffer that the current
+`setTLSBufferSize()` implies, plus the probe's margin and client state (16384 bytes at the default 8192).  Only worth
+enabling where something else on the device allocates while the fetch runs - see "Memory and the TLS Handshake".
+
+`setSSLReserveBytes(size_t bytes);` The same reserve with an explicit size; `0` turns it off, a non-zero value also
+turns it on.
 
 `setBuffer(size_t bytes)` Sets the buffer size.  Bigger is faster.
 
@@ -235,6 +249,8 @@ finish while a server that has genuinely stopped still ends the transfer.  Set i
   updater.setTimeout(15000);       // 15000ms / 15s for timeout (for each check)
   updater.setUserAgent("MyESPProject/1.2.3 (https://github.com/me/MyESPProject)");
   updater.setInsecure(false);      // insecure mode enabled
+  updater.setTLSBufferSize(8192);  // ESP8266 only: BearSSL receive buffer request
+  updater.setSSLReserve(true);     // reserve through HTTPClient setup (on by default on ESP32, off on ESP8266)
   updater.setBuffer(2048);
   updater.setYieldInterval(20);
   updater.setReadDeadline(15000);  // 15s total wait within one chunk
@@ -251,6 +267,8 @@ finish while a server that has genuinely stopped still ends the transfer.  Set i
   updater->setTimeout(15000);
   updater->setUserAgent("MyESPProject/1.2.3 (https://github.com/me/MyESPProject)");
   updater->setInsecure(false);
+  updater->setTLSBufferSize(8192);  // ESP8266 only: BearSSL receive buffer request
+  updater->setSSLReserve(true);     // reserve through HTTPClient setup (on by default on ESP32, off on ESP8266)
   updater->setBuffer(2048);
   updater->setYieldInterval(20);
   updater->setReadDeadline(15000);  // 15s total wait within one chunk
@@ -260,8 +278,10 @@ finish while a server that has genuinely stopped still ends the transfer.  Set i
 
 ### Memory and the TLS Handshake
 
-Before each TLS connection the library asks the allocator that mbedTLS will actually use, instead of comparing
-`ESP.getFreeHeap()` against a fixed floor:
+Before each TLS connection the library asks the allocator that TLS will actually use, instead of comparing
+`ESP.getFreeHeap()` against a fixed floor.
+
+**ESP32 (mbedtls).** The probe allocates the three blocks a handshake holds at once:
 
 ```cpp
 void* in  = mbedtls_calloc(1, 16384);   // TLS record buffer, in
@@ -272,8 +292,8 @@ ok = in && out && ctx;                  // held at once: fragmentation is what f
 
 - The three blocks are held simultaneously because a handshake needs them simultaneously, then freed at once.
   Total free bytes say nothing about the largest contiguous block, and a handshake fails on the largest block.
-- This is correct whichever pool mbedTLS was built to use.  Arduino ships it on internal DRAM
-  (`CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC`), while an mbedTLS rebuilt with `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC` takes
+- This is correct whichever pool mbedtls was built to use.  Arduino ships it on internal DRAM
+  (`CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC`), while an mbedtls rebuilt with `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC` takes
   the same buffers from PSRAM.  A version check cannot see a rebuilt archive; asking the allocator can.
 - On a board without PSRAM the probe simply lands in internal DRAM, which is where TLS will allocate as well.  No
   PSRAM requirement is introduced.
@@ -282,8 +302,46 @@ ok = in && out && ctx;                  // held at once: fragmentation is what f
 - When the probe fails, `OUT_OF_MEMORY` is returned and the buffer that could not be allocated is named in the log,
   without needing `verbose`.
 
-The two anti-fragmentation reserves are separate and unchanged: a `malloc(40000)` is held through `HTTPClient`
-setup and freed immediately before the handshake.
+**ESP8266 (BearSSL).** There is no `mbedtls_calloc` to ask, and BearSSL's geometry is different: it wants one record
+buffer, and the core adds `MAX_IN_OVERHEAD` (325 bytes) to whatever `setBufferSizes()` was given.  The probe asks
+`malloc()` for that record buffer - the configured receive buffer, the overhead and a margin - plus the client
+state beside it:
+
+```cpp
+probeBlock = tlsRxBytes + 325 + 3771;      // request + MAX_IN_OVERHEAD + probe margin
+ok = malloc(probeBlock) && malloc(4096);   // record buffer and client state, held at once
+```
+
+`tlsRxBytes` is the BearSSL receive buffer (8192 by default; `setTLSBufferSize()` changes it), so the default probe
+is 12288 bytes.  The `[Heap]` line reports that figure and the free heap and largest block **as they were before
+the probe allocated** - the numbers a reader is asking about.  The `[Trace]` lines report the same for each step of
+the fetch: `ESP.getFreeContStack()` is the remaining stack of the Arduino `loop()` task, where "cont" is short for
+**continuation**, not for contiguous memory.
+
+**Keep the buffer modest.**  The receive buffer is the largest single allocation a transfer makes and it is held for
+the whole of it.  At the core's own request size of 16384 it becomes 16709 after the 325-byte overhead, and on a
+~30 KB boot heap that is more than half of everything free while lwIP is still allocating transmit pbufs.  When its
+next pbuf comes back null, lwIP's `tcp_output_alloc_header_common` copies a header through it: exception 29 inside
+ROM `memcpy`, `excvaddr` 0, in the system context.  At the default 8192 (8517 allocated) there is 8.5 KB free at the
+same moment and the transfer completes.  A record larger than the buffer is a clean failure - a record overflow,
+not a shortage - so erring small is the safe direction.  `ESPFILEUPDATER_TLS_RX` changes the default at build time.
+
+**The anti-fragmentation reserve.**  The probe predicts, but it cannot stop a second allocator from taking the
+block between the probe and the handshake.  That is what the reserve is for: `malloc()` it before `HTTPClient` is
+set up, hold it through the setup, free it immediately before the handshake.  It is on by default on ESP32 (40000
+bytes) and off by default on ESP8266, where holding 20,000 of a ~32 KB boot heap left the SDK's WiFi driver too
+little to receive with - the same exception 29 inside `memcpy` as above - so the reserve costs exactly what it
+holds.  A sketch with a second allocator can turn it back on:
+
+```cpp
+updater.setTLSBufferSize(8192);    // keeps the probe at 12288 on ESP8266
+updater.setSSLReserve(true);       // reserves 16384 bytes at that buffer size (ESP8266)
+updater.setSSLReserveBytes(20000); // or an explicit size; 0 turns it off
+```
+
+**Run the updater before any WebUI or server is started.**  That removes a second competitor for the same heap.
+It is not sufficient on its own: lwIP allocates while the device is connected whether a page is up or not, which
+is why the buffer size above matters more than the ordering.
 
 ### UpdateStatus Enum
 
@@ -380,6 +438,7 @@ Check the `examples` folder for examples of how to use the ESPFileUpdater librar
 
 | Date       | Version | Release Notes             |
 | ---------- | ------- |-------------------------- |
+| 2026.12.14 | 2.0.0   | Updated for ESP8266 (8 KB BearSSL receive buffer, probe from one geometry), runtime `setTLSBufferSize()` and `setSSLReserve()` / `setSSLReserveBytes()`, verbose logging more verbose |
 | 2026.11.12 | 1.6.0   | Allocator-based TLS heap probe, tolerant chunk reads, always-on errors, one-character file suffixes, recursive directories |
 | 2026.10.19 | 1.5.0   | Verified downloads: incomplete transfers are rejected, the swap is size-checked with a .bak rollback, and the .meta file is written only after the swap and records the file size |
 | 2026.08.10 | 1.4.2   | Add heap coalesce and reserve so SSL connections always get 40KB contiguous DRAM |

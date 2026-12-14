@@ -1,4 +1,4 @@
-// ESPFileUpdater 1.6.0 -- Created by Trip5 : https://github.com/trip5/ESPFileUpdater
+// ESPFileUpdater 2.0.0 -- Created by Trip5 : https://github.com/trip5/ESPFileUpdater
 
 #include "ESPFileUpdater.h"
 #include <time.h>
@@ -7,23 +7,9 @@
 #include <Arduino.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
-#include <WiFi.h>
-#include <mbedtls/platform.h>   // mbedtls_calloc/free, so the heap gate can ask the allocator TLS will use
 
-// Compatibility for mbedtls_sha256_*_ret functions (for older ESP32 Arduino cores)
-#if !defined(mbedtls_sha256_starts_ret)
-#define mbedtls_sha256_starts_ret mbedtls_sha256_starts
-#define mbedtls_sha256_update_ret mbedtls_sha256_update
-#define mbedtls_sha256_finish_ret mbedtls_sha256_finish
-#endif
-
-// Bytes reserved for a TLS handshake while HTTPClient is being set up. The geometry is two record buffers plus the
-// context: 2 * MBEDTLS_SSL_MAX_CONTENT_LEN + ~8KB = 2 * 16384 + 8192 = 40960, so 40000 is that sum, rounded down.
-// Deliberately a constant rather than derived from MBEDTLS_SSL_MAX_CONTENT_LEN: that macro is not exposed by
-// <mbedtls/platform.h>, and on IDF 5.x the record sizes moved to CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN and
-// CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN, so a derivation would be silently wrong on one core generation and right on
-// another. A rounded constant that is right everywhere beats an expression that is only right somewhere.
-#define ESPFILEUPDATER_MIN_HEAP_FOR_SSL 40000
+// The TLS memory geometry - record buffer, probe, ESPFILEUPDATER_MIN_HEAP_FOR_SSL and the default reserve -
+// is defined once in ESPFileUpdater.h, so this file and every caller read the same numbers.
 
 // Largest chunk size accepted while parsing chunked transfer framing (1 MB)
 #define ESPFILEUPDATER_MAX_CHUNK_SIZE 1048576
@@ -77,12 +63,47 @@ static void yieldIfDue(uint32_t& lastYieldTime, uint32_t interval) {
 // with no PSRAM, or on a core whose mbedTLS allocates internally, this simply probes internal DRAM - the same answer the
 // old test was approximating, measured instead of guessed.
 //
-// The probe above only predicts. A concurrent task (audio streaming, for instance) can still fragment the heap
-// between the probe and the handshake, so each call site takes a reserve of ESPFILEUPDATER_MIN_HEAP_FOR_SSL with
-// malloc(), holds it through HTTPClient setup, and frees it immediately before the handshake so mbedTLS can claim
-// exactly that block. The protection covers that window only; nothing is held for the life of the object.
-#if defined(MBEDTLS_PLATFORM_MEMORY)
-static bool checkHeapForSSL(const String& localPath, bool verbose) {
+// The probe only predicts.  A second allocator can still take or fragment the heap between the probe and the
+// handshake, so the call sites take a reserve of sslReserveSize() bytes with malloc(), hold it through
+// HTTPClient setup, and free it immediately before the handshake so the TLS stack can claim exactly that
+// block.  The reserve is off by default on ESP8266 (see ESPFILEUPDATER_SSL_RESERVE in the header);
+// setSSLReserve() and setSSLReserveBytes() change it at runtime.
+#if defined(ESP8266)
+// BearSSL's geometry, not mbedtls'.  One record buffer - the configured receive buffer, the core's record
+// overhead and the probe's margin - with client state beside it: asking for mbedtls' two 16 KB record
+// buffers here would refuse a handshake this device can afford.  malloc() is BearSSL's own allocator on
+// this core, so the probe asks the same pool the handshake will use, and the largest contiguous block is
+// reported because that, not the total, is what decides whether it succeeds.
+static bool checkHeapForSSL(const String& localPath, bool verbose, size_t tlsRxBytes) {
+    // Measured BEFORE the probe allocates.  Printing free heap and largest block while the probe holds its
+    // own blocks makes a healthy heap look starved; these are the numbers a reader is actually asking for.
+    const uint32_t freeBefore  = (uint32_t)ESP.getFreeHeap();
+    const uint32_t blockBefore = espFileUpdaterLargestBlock();
+
+    const size_t probeBlock = tlsRxBytes + ESPFILEUPDATER_RECORD_OVERHEAD + ESPFILEUPDATER_PROBE_MARGIN;
+    void* in  = malloc(probeBlock);
+    void* ctx = malloc(ESPFILEUPDATER_PROBE_STATE);
+    const bool ok = (in != nullptr && ctx != nullptr);
+    if (!ok) {
+        Serial.printf("[ESPFileUpdater: %s] [Error] Not enough contiguous memory for a BearSSL handshake: "
+                      "a %u byte record buffer %s, %u bytes of client state %s "
+                      "(free %u, largest block %u)\n",
+            localPath.c_str(), (unsigned)probeBlock,
+            in ? "fits" : "does not fit", (unsigned)ESPFILEUPDATER_PROBE_STATE,
+            ctx ? "fits" : "does not fit",
+            (unsigned)freeBefore, (unsigned)blockBefore);
+    } else if (verbose) {
+        Serial.printf("[ESPFileUpdater: %s] [Heap] BearSSL handshake room confirmed: a %u byte record "
+                      "buffer and %u bytes of client state both fit (free %u, largest block %u)\n",
+            localPath.c_str(), (unsigned)probeBlock, (unsigned)ESPFILEUPDATER_PROBE_STATE,
+            (unsigned)freeBefore, (unsigned)blockBefore);
+    }
+    if (in)  free(in);
+    if (ctx) free(ctx);
+    return ok;
+}
+#elif defined(MBEDTLS_PLATFORM_MEMORY)
+static bool checkHeapForSSL(const String& localPath, bool verbose, size_t) {
     void* in  = mbedtls_calloc(1, 16384);
     void* out = mbedtls_calloc(1, 16384);
     void* ctx = mbedtls_calloc(1, 8192);
@@ -103,7 +124,7 @@ static bool checkHeapForSSL(const String& localPath, bool verbose) {
 }
 #else
 // No MBEDTLS_PLATFORM_MEMORY to probe through: keep the original total-heap test.
-static bool checkHeapForSSL(const String& localPath, bool verbose) {
+static bool checkHeapForSSL(const String& localPath, bool verbose, size_t) {
     uint32_t freeHeap = ESP.getFreeHeap();
     if (freeHeap < ESPFILEUPDATER_MIN_HEAP_FOR_SSL) {
         Serial.printf("[ESPFileUpdater: %s] [Error] Insufficient heap (%u bytes, need %d). Aborting.\n",
@@ -196,7 +217,7 @@ ESPFileUpdater::UpdateStatus ESPFileUpdater::checkAndUpdate(const String& localP
     }
 
     // Check heap before attempting SSL connection
-    if (!checkHeapForSSL(localPath, verbose)) {
+    if (!checkHeapForSSL(localPath, verbose, _tlsRxBytes)) {
         return OUT_OF_MEMORY;
     }
 
@@ -209,28 +230,31 @@ ESPFileUpdater::UpdateStatus ESPFileUpdater::checkAndUpdate(const String& localP
         if (verbose) Serial.printf("[ESPFileUpdater: %s] [Retry] Attempt %d of %d\n", localPath.c_str(), attempt, _retryCount);
         delay(_retryDelay);
         // Recheck heap before each retry
-        if (!checkHeapForSSL(localPath, verbose)) {
+        if (!checkHeapForSSL(localPath, verbose, _tlsRxBytes)) {
             return OUT_OF_MEMORY;
         }
       }
 
-    // Allocate contiguous heap reserve to prevent fragmentation
-    void* sslReserve = malloc(ESPFILEUPDATER_MIN_HEAP_FOR_SSL);
-    if (!sslReserve) {
-      Serial.printf("[ESPFileUpdater: %s] [Error] Failed to reserve %d bytes for SSL (heap: %u)\n",
-          localPath.c_str(), ESPFILEUPDATER_MIN_HEAP_FOR_SSL, (unsigned)ESP.getFreeHeap());
-      return OUT_OF_MEMORY;
+    // Anti-fragmentation reserve, if configured; off by default (see ESPFILEUPDATER_SSL_RESERVE in the
+    // header).  Held through HTTPClient setup, freed immediately before the handshake.
+    void* sslReserve = nullptr;
+    const size_t reserveBytes = sslReserveSize();
+    if (reserveBytes > 0) {
+      sslReserve = malloc(reserveBytes);
+      if (!sslReserve) {
+        Serial.printf("[ESPFileUpdater: %s] [Error] Failed to reserve %u bytes for TLS (free heap: %u)\n",
+            localPath.c_str(), (unsigned)reserveBytes, (unsigned)ESP.getFreeHeap());
+        return OUT_OF_MEMORY;
+      }
     }
 
     WiFiClientSecure secureClient;
+    espFileUpdaterTuneTls(secureClient, _tlsRxBytes);  // BearSSL buffer geometry; no-op on ESP32
     HTTPClient http;
 
-    if (_insecure) {
-      secureClient.setInsecure();
-      http.begin(secureClient, remoteURL);
-    } else {
-      http.begin(remoteURL);
-    }
+    if (verbose) espFileUpdaterTrace(localPath, "before begin");
+    espFileUpdaterBeginHttp(http, secureClient, remoteURL, _insecure);
+    if (verbose) espFileUpdaterTrace(localPath, "after begin");
 
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent(_userAgent);
@@ -238,7 +262,9 @@ ESPFileUpdater::UpdateStatus ESPFileUpdater::checkAndUpdate(const String& localP
     // Free reserve immediately before TLS handshake so mbedtls can claim it
     free(sslReserve);
 
+    if (verbose) espFileUpdaterTrace(localPath, "before HEAD");
     int httpCode = http.sendRequest("HEAD");
+    if (verbose) espFileUpdaterTrace(localPath, "after HEAD");
 
     if (httpCode <= 0) {
       Serial.printf("[ESPFileUpdater: %s] [Error] Server unreachable.\n", localPath.c_str());
@@ -295,7 +321,7 @@ ESPFileUpdater::UpdateStatus ESPFileUpdater::checkAndUpdate(const String& localP
   }
 
   // Check heap before second SSL connection (download)
-  if (!checkHeapForSSL(localPath, verbose)) {
+  if (!checkHeapForSSL(localPath, verbose, _tlsRxBytes)) {
     return OUT_OF_MEMORY;
   }
 
@@ -307,28 +333,31 @@ ESPFileUpdater::UpdateStatus ESPFileUpdater::checkAndUpdate(const String& localP
     if (attempt > 0) {
       if (verbose) Serial.printf("[ESPFileUpdater: %s] [Retry] Download attempt %d of %d\n", localPath.c_str(), attempt, _retryCount);
       delay(_retryDelay);
-      if (!checkHeapForSSL(localPath, verbose)) {
+      if (!checkHeapForSSL(localPath, verbose, _tlsRxBytes)) {
         return OUT_OF_MEMORY;
       }
     }
 
-  // Allocate contiguous heap reserve to prevent fragmentation
-  void* sslReserve = malloc(ESPFILEUPDATER_MIN_HEAP_FOR_SSL);
-  if (!sslReserve) {
-    Serial.printf("[ESPFileUpdater: %s] [Error] Failed to reserve %d bytes for SSL (heap: %u)\n",
-        localPath.c_str(), ESPFILEUPDATER_MIN_HEAP_FOR_SSL, (unsigned)ESP.getFreeHeap());
-    return OUT_OF_MEMORY;
+  // Anti-fragmentation reserve, if configured; off by default (see ESPFILEUPDATER_SSL_RESERVE in the
+  // header).  Held through HTTPClient setup, freed immediately before the handshake.
+  void* sslReserve = nullptr;
+  const size_t reserveBytes = sslReserveSize();
+  if (reserveBytes > 0) {
+    sslReserve = malloc(reserveBytes);
+    if (!sslReserve) {
+      Serial.printf("[ESPFileUpdater: %s] [Error] Failed to reserve %u bytes for TLS (free heap: %u)\n",
+          localPath.c_str(), (unsigned)reserveBytes, (unsigned)ESP.getFreeHeap());
+      return OUT_OF_MEMORY;
+    }
   }
 
   WiFiClientSecure secureClient;
+  espFileUpdaterTuneTls(secureClient, _tlsRxBytes);  // BearSSL buffer geometry; no-op on ESP32
   HTTPClient http;
 
-  if (_insecure) {
-    secureClient.setInsecure();
-    http.begin(secureClient, remoteURL);
-  } else {
-    http.begin(remoteURL);
-  }
+  if (verbose) espFileUpdaterTrace(localPath, "before begin (download)");
+  espFileUpdaterBeginHttp(http, secureClient, remoteURL, _insecure);
+  if (verbose) espFileUpdaterTrace(localPath, "after begin (download)");
 
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setUserAgent(_userAgent);
@@ -336,7 +365,9 @@ ESPFileUpdater::UpdateStatus ESPFileUpdater::checkAndUpdate(const String& localP
   // Free reserve immediately before TLS handshake so mbedtls can claim it
   free(sslReserve);
 
+  if (verbose) espFileUpdaterTrace(localPath, "before GET");
   int getCode = http.GET();
+  if (verbose) espFileUpdaterTrace(localPath, "after GET");
   if (getCode != HTTP_CODE_OK) {
     Serial.printf("[ESPFileUpdater: %s] [Error] GET failed. HTTP code: %d. Aborting.\n", localPath.c_str(), getCode);
     http.end();
@@ -472,14 +503,10 @@ ESPFileUpdater::UpdateStatus ESPFileUpdater::isRemoteFileNewer(const String& loc
     if (verbose) Serial.printf("[ESPFileUpdater: %s] [Fallback] No Last-Modified header or server ignored request. Trying GET for file hash...\n", localPath.c_str());
 
     WiFiClientSecure secureClient;
+    espFileUpdaterTuneTls(secureClient, _tlsRxBytes);  // BearSSL buffer geometry; no-op on ESP32
     HTTPClient http;
 
-    if (_insecure) {
-      secureClient.setInsecure();
-      http.begin(secureClient, remoteURL);
-    } else {
-      http.begin(remoteURL);
-    }
+    espFileUpdaterBeginHttp(http, secureClient, remoteURL, _insecure);
 
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     http.setUserAgent(_userAgent);
@@ -888,9 +915,8 @@ bool ESPFileUpdater::swapInVerifiedFile(const String& localPath, const String& t
 }
 
 String ESPFileUpdater::calculateFileHash(File& file) {
-  mbedtls_sha256_context ctx;
-  mbedtls_sha256_init(&ctx);
-  mbedtls_sha256_starts_ret(&ctx, 0);
+  ESPFileUpdaterSha256 sha;
+  sha.begin();
 
   uint8_t buffer[512];
   int len;
@@ -900,22 +926,20 @@ String ESPFileUpdater::calculateFileHash(File& file) {
     if (total + toRead > _maxSize) toRead = _maxSize - total;
     len = file.read(buffer, toRead);
     if (len <= 0) break;
-    mbedtls_sha256_update_ret(&ctx, buffer, len);
+    sha.update(buffer, (size_t)len);
     total += len;
     yield();
   }
 
   uint8_t hash[32];
-  mbedtls_sha256_finish_ret(&ctx, hash);
-  mbedtls_sha256_free(&ctx);
+  sha.finish(hash);
 
   return hashToString(hash);
 }
 
 String ESPFileUpdater::calculateStreamHash(WiFiClient& stream, size_t maxBytes, bool chunked) {
-  mbedtls_sha256_context ctx;
-  mbedtls_sha256_init(&ctx);
-  mbedtls_sha256_starts_ret(&ctx, 0);
+  ESPFileUpdaterSha256 sha;
+  sha.begin();
 
   uint8_t buffer[512];
   size_t total = 0;
@@ -932,13 +956,13 @@ String ESPFileUpdater::calculateStreamHash(WiFiClient& stream, size_t maxBytes, 
       size_t firstLineLen = firstLine.length();
       if (firstLineLen > 0 && total < maxBytes) {
         size_t toHash = (total + firstLineLen > maxBytes) ? (maxBytes - total) : firstLineLen;
-        mbedtls_sha256_update_ret(&ctx, (const uint8_t*)firstLine.c_str(), toHash);
+        sha.update(firstLine.c_str(), toHash);
         total += toHash;
       }
       // Only hash the consumed delimiter when a line was actually probed.
       if (firstLineLen > 0 && total < maxBytes) {
         uint8_t nl = '\n';
-        mbedtls_sha256_update_ret(&ctx, &nl, 1);
+        sha.update(&nl, 1);
         total++;
       }
       chunked = false;
@@ -953,7 +977,7 @@ String ESPFileUpdater::calculateStreamHash(WiFiClient& stream, size_t maxBytes, 
           if (total + toRead > maxBytes) toRead = maxBytes - total;
           len = stream.readBytes(buffer, toRead);
           if (len == 0) { framingOk = false; break; }
-          mbedtls_sha256_update_ret(&ctx, buffer, len);
+          sha.update(buffer, (size_t)len);
           total += len;
           remaining -= len;
           yield();
@@ -985,13 +1009,12 @@ String ESPFileUpdater::calculateStreamHash(WiFiClient& stream, size_t maxBytes, 
       if (!framingOk) {
         // The hash would describe framing garbage, so report it as unusable and let
         // the caller fall back to a full download.
-        mbedtls_sha256_free(&ctx);
+        sha.abandon();
         return "";
       }
 
       uint8_t hash[32];
-      mbedtls_sha256_finish_ret(&ctx, hash);
-      mbedtls_sha256_free(&ctx);
+      sha.finish(hash);
       return hashToString(hash);
     }
   }
@@ -1002,14 +1025,13 @@ String ESPFileUpdater::calculateStreamHash(WiFiClient& stream, size_t maxBytes, 
     if (total + toRead > maxBytes) toRead = maxBytes - total;
     len = stream.readBytes(buffer, toRead);
     if (len <= 0) break;
-    mbedtls_sha256_update_ret(&ctx, buffer, len);
+    sha.update(buffer, (size_t)len);
     total += len;
     yield();
   }
 
   uint8_t hash[32];
-  mbedtls_sha256_finish_ret(&ctx, hash);
-  mbedtls_sha256_free(&ctx);
+  sha.finish(hash);
 
   return hashToString(hash);
 }
@@ -1040,7 +1062,7 @@ time_t ESPFileUpdater::parseMaxAge(const String& maxAgeStr) {
   s.trim();
   s.replace(" ", "");
   // Find where the digits end and the unit begins
-  int idx = 0;
+  unsigned int idx = 0;
   while (idx < s.length() && isDigit(s[idx])) idx++;
   if (idx == 0) return 0; // No number found
 

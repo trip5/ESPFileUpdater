@@ -1,17 +1,223 @@
-// ESPFileUpdater 1.6.0 -- Created by Trip5 : https://github.com/trip5/ESPFileUpdater
+// ESPFileUpdater 2.0.0 -- Created by Trip5 : https://github.com/trip5/ESPFileUpdater
 
 #pragma once
 
 #include <Arduino.h>
-#include <HTTPClient.h>
 #include <FS.h>
-#include <mbedtls/sha256.h>
 #include <WiFiClient.h>
-#include <WiFiClientSecure.h>
-#include <WiFi.h>
+
+// ---------------------------------------------------------------------------------------------
+// Per-core glue.
+//
+// The differences between Arduino-ESP32 and Arduino-ESP8266 that the library has to care about:
+//
+//   * the TLS stack.  ESP32 ships mbedtls, which also exposes its allocator so the heap gate can
+//     ask the allocator the handshake will actually use.  ESP8266 ships BearSSL and has no mbedtls
+//     at all, so an unconditional include of <mbedtls/sha256.h> would not compile there.
+//   * SHA256.  mbedtls on ESP32, br_sha256 on ESP8266.
+//   * the TLS memory geometry.  mbedtls sizes its own record buffers; BearSSL is given them
+//     explicitly through setBufferSizes() and has a smaller footprint.  Defined below.
+//
+// Everything below is #if-guarded, so the ESP32 path behaves exactly as it did before the ESP8266 port.
+// ---------------------------------------------------------------------------------------------
+
+#if defined(ESP8266)
+  #include <ESP8266WiFi.h>
+  #include <ESP8266HTTPClient.h>       // there is no HTTPClient.h on this core
+  #include <WiFiClientSecureBearSSL.h>
+  #include <bearssl/bearssl_hash.h>
+
+  // ESP32's FS spells these; ESP8266 opens by mode string.
+  #ifndef FILE_READ
+    #define FILE_READ "r"
+  #endif
+  #ifndef FILE_WRITE
+    #define FILE_WRITE "w"
+  #endif
+#else
+  #include <WiFi.h>
+  #include <WiFiClientSecure.h>
+  #include <HTTPClient.h>
+  #include <mbedtls/platform.h>  // mbedtls_calloc/free, so the heap gate can ask the allocator TLS will use
+  #include <mbedtls/sha256.h>
+
+  // Compatibility for mbedtls_sha256_*_ret functions (for older ESP32 Arduino cores)
+  #if !defined(mbedtls_sha256_starts_ret)
+    #define mbedtls_sha256_starts_ret mbedtls_sha256_starts
+    #define mbedtls_sha256_update_ret mbedtls_sha256_update
+    #define mbedtls_sha256_finish_ret mbedtls_sha256_finish
+  #endif
+#endif
+
 #ifdef ETH
   #include <ETH.h>
 #endif
+
+// One incremental SHA256, whichever stack the core has.  Kept as a class so calculateFileHash() and
+// calculateStreamHash() read exactly as they did, with no per-platform branching in the body.
+class ESPFileUpdaterSha256 {
+ public:
+  void begin() {
+#if defined(ESP8266)
+    br_sha256_init(&_ctx);
+#else
+    mbedtls_sha256_init(&_ctx);
+    mbedtls_sha256_starts_ret(&_ctx, 0);
+#endif
+  }
+
+  void update(const void* data, size_t len) {
+#if defined(ESP8266)
+    br_sha256_update(&_ctx, data, len);
+#else
+    mbedtls_sha256_update_ret(&_ctx, (const uint8_t*)data, len);
+#endif
+  }
+
+  // Writes the 32-byte digest and releases whatever the stack allocated for the context.
+  void finish(uint8_t out[32]) {
+#if defined(ESP8266)
+    br_sha256_out(&_ctx, out);
+#else
+    mbedtls_sha256_finish_ret(&_ctx, out);
+    mbedtls_sha256_free(&_ctx);
+#endif
+  }
+
+  // For the one path that abandons a hash halfway through.
+  void abandon() {
+#if !defined(ESP8266)
+    mbedtls_sha256_free(&_ctx);
+#endif
+  }
+
+ private:
+#if defined(ESP8266)
+  br_sha256_context _ctx;
+#else
+  mbedtls_sha256_context _ctx;
+#endif
+};
+
+// The largest contiguous block the heap can hand out.  A handshake fails on the largest piece, not the
+// total, and the two cores spell the accessor differently.
+inline uint32_t espFileUpdaterLargestBlock() {
+#if defined(ESP8266)
+  return ESP.getMaxFreeBlockSize();
+#else
+  return ESP.getMaxAllocHeap();
+#endif
+}
+
+// Trace one step of the fetch, so a crash inside it can be attributed to the call that never returned.
+// Only called when the caller asks for verbose output.
+//
+// "Loop task stack left" is ESP.getFreeContStack(): the remaining stack of the Arduino loop() task, whose
+// "cont" name is short for continuation, NOT for contiguous memory. It answers a different question from
+// the heap - whether a deep TLS call chain can run at all - and 4096 bytes is what there is to start with.
+// "Largest block" is the biggest single allocation still available, which is what a contiguous request
+// either gets or does not.
+inline void espFileUpdaterTrace(const String& localPath, const char* step) {
+#if defined(ESP8266)
+  const uint32_t stackLeft = (uint32_t)ESP.getFreeContStack();
+#else
+  const uint32_t stackLeft = 0;
+#endif
+  Serial.printf("[ESPFileUpdater: %s] [Trace] %s: loop task stack left %u bytes, heap free %u, "
+                "largest block %u\n",
+      localPath.c_str(), step, (unsigned)stackLeft, (unsigned)ESP.getFreeHeap(),
+      (unsigned)espFileUpdaterLargestBlock());
+}
+
+// BearSSL needs its record buffers named explicitly; mbedtls sizes its own.
+//
+// The receive buffer is the largest single allocation a transfer makes, and it is held for the whole of
+// it.  The core clamps the request to 512..16384 and then adds MAX_IN_OVERHEAD (325 bytes), so a request
+// of 8192 is allocated as 8517.  A few-KB file is the common case, so 8192 leaves the rest of a ~30 KB
+// boot heap for lwIP to keep allocating transmit pbufs while the handshake runs.  The core's own default
+// of 16384 becomes 16709 and does not: with that much held, lwIP's next transmit pbuf can come back
+// null and tcp_output_alloc_header_common then copies a header through it (exception 29 in ROM memcpy,
+// excvaddr 0).  If a server sends a record larger than the buffer the failure is a clean record
+// overflow rather than a shortage, so erring small is the safe direction.
+#define ESPFILEUPDATER_RECORD_OVERHEAD 325
+#ifdef ESPFILEUPDATER_TLS_RX
+  #define ESPFILEUPDATER_TLS_RX_BYTES ESPFILEUPDATER_TLS_RX
+#else
+  #define ESPFILEUPDATER_TLS_RX_BYTES 8192
+#endif
+
+// The pre-flight probe asks the allocator for one record buffer - the configured receive buffer, the
+// core's overhead and this margin - and, beside it, the bytes of BearSSL client state below.  The margin
+// is deliberate: the probe is meant to refuse early, not to measure the allocation to the byte.  3771
+// makes the probe 12288 bytes for the default 8192 buffer, and it follows the buffer when that changes.
+#ifndef ESPFILEUPDATER_PROBE_MARGIN
+  #define ESPFILEUPDATER_PROBE_MARGIN 3771
+#endif
+#define ESPFILEUPDATER_PROBE_STATE 4096
+
+// The contiguous heap a TLS handshake needs on this core, in one number.
+//
+// ESP32: mbedtls sizes its own record buffers: two of MBEDTLS_SSL_MAX_CONTENT_LEN (16384) plus about
+// 8 KB of context is 40960, so 40000 is that sum rounded down.  It is a constant rather than derived
+// from the macro because IDF 5.x moved the record sizes to CONFIG_* symbols, so a derivation would be
+// silently wrong on one core generation and right on another.
+//
+// ESP8266: the record buffer the probe asks for, plus the client state it asks for beside it.
+#ifndef ESPFILEUPDATER_MIN_HEAP_FOR_SSL
+  #if defined(ESP8266)
+    #define ESPFILEUPDATER_MIN_HEAP_FOR_SSL \
+        (ESPFILEUPDATER_TLS_RX_BYTES + ESPFILEUPDATER_RECORD_OVERHEAD + \
+         ESPFILEUPDATER_PROBE_MARGIN + ESPFILEUPDATER_PROBE_STATE)
+  #else
+    #define ESPFILEUPDATER_MIN_HEAP_FOR_SSL 40000
+  #endif
+#endif
+
+// How much heap to hold aside while HTTPClient is being set up, so nothing else can fragment the pool
+// between the probe and the handshake.  The reserve is for a device whose heap has a second allocator -
+// a task streaming audio in the background, for instance - which can take or fragment the block between
+// the probe and the handshake.  It is not needed where the fetch is the only thing allocating, and it
+// costs what it holds:
+//
+// ESP32 defaults it on, at ESPFILEUPDATER_MIN_HEAP_FOR_SSL.  ESP8266 defaults it off: with about 32 KB
+// free at boot, holding a 20,000-byte reserve left the SDK's WiFi driver too little to receive with,
+// and it copied a frame into a null destination - exception 29 inside ROM memcpy, excvaddr 0 - which
+// reset the chip, and the fetch that never completed repeated it on every boot.  A sketch that does have
+// a second allocator on ESP8266 can call setSSLReserve(true), and should weigh that against its heap.
+#ifndef ESPFILEUPDATER_SSL_RESERVE
+  #if defined(ESP8266)
+    #define ESPFILEUPDATER_SSL_RESERVE 0
+  #else
+    #define ESPFILEUPDATER_SSL_RESERVE ESPFILEUPDATER_MIN_HEAP_FOR_SSL
+  #endif
+#endif
+
+inline void espFileUpdaterTuneTls(WiFiClientSecure& client, size_t rxBytes) {
+#if defined(ESP8266)
+  client.setBufferSizes((int)rxBytes, 512);
+#else
+  (void)client;
+  (void)rxBytes;
+#endif
+}
+
+// Start a request.  ESP8266 removed the one-argument HTTPClient::begin(), so every request has to
+// name its client there; and since the client this library creates carries no trust anchors,
+// "_insecure == false" can only mean "as secure as this image allows", which is still BearSSL
+// without a pinned CA.  On ESP32 the original two-branch behaviour is kept byte for byte.
+inline void espFileUpdaterBeginHttp(HTTPClient& http, WiFiClientSecure& secure, const String& url, bool insecure) {
+#if defined(ESP8266)
+  if (insecure) secure.setInsecure();
+  http.begin(secure, url);
+#else
+  if (insecure) {
+    secure.setInsecure();
+    http.begin(secure, url);
+  } else {
+    http.begin(url);
+  }
+#endif
+}
 
 /// @brief Class for updating files on ESP devices from a remote HTTP source.
 ///
@@ -35,6 +241,9 @@ public:
   void setReadDeadline(uint32_t ms)   { _readDeadlineMs = ms; }
   void setRetryCount(uint8_t count)   { _retryCount = count; }
   void setRetryDelay(uint32_t ms)     { _retryDelay = ms; }
+  void setTLSBufferSize(size_t bytes) { _tlsRxBytes = bytes; }
+  void setSSLReserve(bool enabled)    { _sslReserve = enabled; }
+  void setSSLReserveBytes(size_t bytes) { _sslReserveBytes = bytes; _sslReserve = (bytes > 0); }
 
   /// @brief Status codes for update attempts.
   enum UpdateStatus {
@@ -73,15 +282,36 @@ private:
   fs::FS& _fs;
   size_t   _maxSize       = 102400;    // 100 KB max stream size for hashing
   uint32_t _timeout       = 15000;     // 15000ms / 15s for timeout (for each check)
+#if defined(ESP8266)
+  // On by default here, and it is not a preference: the BearSSL client this library creates has no
+  // default trust anchor and the library installs none, so a certificate check there can only fail.
+  // The connection is encrypted either way; without an anchor the peer is not proven.  See README,
+  // "Memory and the TLS Handshake".
+  bool     _insecure      = true;      // insecure mode enabled (encrypted, peer unauthenticated)
+#else
   bool     _insecure      = false;     // insecure mode enabled
+#endif
   size_t   _bufferSize    = 2048;      // buffer size for reading/writing during downloads
   uint32_t _yieldInterval = 20;        // yield every X milliseconds (time-based for consistent responsiveness)
   uint32_t _readDeadlineMs = 15000;    // total wait allowed within one chunk before the body is called truncated
   uint8_t  _retryCount    = 2;         // number of retries on transient failures
   uint32_t _retryDelay    = 2000;      // delay between retries in ms
-                                       // the browser / agent to report to servers
-  String   _userAgent = "ESPFileUpdater/1.6.0 (https://github.com/trip5/ESPFileUpdater)";
+  String   _userAgent = "ESPFileUpdater/2.0.0 (https://github.com/trip5/ESPFileUpdater)";
+  size_t   _tlsRxBytes      = ESPFILEUPDATER_TLS_RX_BYTES;   // BearSSL receive buffer request (ESP8266)
+  bool     _sslReserve      = (ESPFILEUPDATER_SSL_RESERVE > 0);  // hold the reserve through setup
+  size_t   _sslReserveBytes = ESPFILEUPDATER_SSL_RESERVE;    // 0 with _sslReserve: derived from the geometry
 
+  /// @brief Bytes to hold aside for the handshake, 0 when the reserve is off.
+  size_t sslReserveSize() const {
+    if (!_sslReserve) return 0;
+    if (_sslReserveBytes > 0) return _sslReserveBytes;
+#if defined(ESP8266)
+    return _tlsRxBytes + ESPFILEUPDATER_RECORD_OVERHEAD + ESPFILEUPDATER_PROBE_MARGIN +
+           ESPFILEUPDATER_PROBE_STATE;
+#else
+    return ESPFILEUPDATER_MIN_HEAP_FOR_SSL;
+#endif
+  }
 
   /// @brief Wait until the filesystem is ready (SPIFFS mounted).
   /// @return true if ready, false if timeout.
