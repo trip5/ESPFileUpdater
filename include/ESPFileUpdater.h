@@ -1,4 +1,4 @@
-// ESPFileUpdater 2.0.0 -- Created by Trip5 : https://github.com/trip5/ESPFileUpdater
+// ESPFileUpdater 2.0.1 -- Created by Trip5 : https://github.com/trip5/ESPFileUpdater
 
 #pragma once
 
@@ -296,7 +296,7 @@ private:
   uint32_t _readDeadlineMs = 15000;    // total wait allowed within one chunk before the body is called truncated
   uint8_t  _retryCount    = 2;         // number of retries on transient failures
   uint32_t _retryDelay    = 2000;      // delay between retries in ms
-  String   _userAgent = "ESPFileUpdater/2.0.0 (https://github.com/trip5/ESPFileUpdater)";
+  String   _userAgent = "ESPFileUpdater/2.0.1 (https://github.com/trip5/ESPFileUpdater)";
   size_t   _tlsRxBytes      = ESPFILEUPDATER_TLS_RX_BYTES;   // BearSSL receive buffer request (ESP8266)
   bool     _sslReserve      = (ESPFILEUPDATER_SSL_RESERVE > 0);  // hold the reserve through setup
   size_t   _sslReserveBytes = ESPFILEUPDATER_SSL_RESERVE;    // 0 with _sslReserve: derived from the geometry
