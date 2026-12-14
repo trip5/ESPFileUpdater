@@ -263,10 +263,10 @@ finish while a server that has genuinely stopped still ends the transfer.  Set i
 ```cpp
   ESPFileUpdater* updater = nullptr;
   updater = new ESPFileUpdater(SPIFFS);
-  updater->setMaxSize(102400);
-  updater->setTimeout(15000);
+  updater->setMaxSize(102400);      // 100 KB max stream size for hashing
+  updater->setTimeout(15000);       // 15000ms / 15s for timeout (for each check)
   updater->setUserAgent("MyESPProject/1.2.3 (https://github.com/me/MyESPProject)");
-  updater->setInsecure(false);
+  updater->setInsecure(false);      // insecure mode enabled
   updater->setTLSBufferSize(8192);  // ESP8266 only: BearSSL receive buffer request
   updater->setSSLReserve(true);     // reserve through HTTPClient setup (on by default on ESP32, off on ESP8266)
   updater->setBuffer(2048);
